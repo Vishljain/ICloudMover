@@ -24,6 +24,9 @@ from .manifest import Manifest
 POLL_MS = 500
 RATE_WINDOW = 30.0  # seconds of history behind the throughput/ETA figures
 
+#: Returned by _with_manifest when the manifest could not be opened at all.
+UNAVAILABLE = object()
+
 
 def human(n: float) -> str:
     n = float(n)
@@ -54,6 +57,10 @@ class App(ttk.Frame):
         master.rowconfigure(0, weight=1)
 
         self.engine: TransferEngine | None = None
+        # Tracked explicitly rather than read back from the widgets: Tk returns
+        # button state as a str or a Tcl object depending on internal interning,
+        # so `btn["state"] == "disabled"` is not reliably True even when it is.
+        self._ui_busy = False
         self.log_queue: queue.Queue = queue.Queue()
         self.samples: deque = deque()
         self._last_phase = ""
@@ -330,6 +337,7 @@ class App(ttk.Frame):
         self.samples.clear()
         self.engine = TransferEngine(cfg, log=self._log)
         self.engine.start()
+        self._ui_busy = True
         self.btn_start.configure(state="disabled")
         self.btn_pause.configure(state="normal", text="Pause")
         self.btn_stop.configure(state="normal")
@@ -352,14 +360,20 @@ class App(ttk.Frame):
             self.btn_stop.configure(state="disabled")
 
     def _with_manifest(self, fn):
-        """Open the manifest outside a run (the engine owns it while running)."""
+        """Open the manifest outside a run (the engine owns it while running).
+
+        Returns UNAVAILABLE rather than None when the manifest cannot be opened,
+        so callers can tell that apart from a callback that simply returns
+        nothing -- set_meta does, and using None for both silently swallowed the
+        confirmation message.
+        """
         if self._running():
             messagebox.showinfo("Busy", "Stop the transfer first.")
-            return None
+            return UNAVAILABLE
         path = self.var_manifest.get().strip()
         if not path or not os.path.exists(path):
             messagebox.showerror("Manifest", "No manifest file yet - run a scan first.")
-            return None
+            return UNAVAILABLE
         m = Manifest(path)
         try:
             return fn(m)
@@ -368,16 +382,16 @@ class App(ttk.Frame):
 
     def _requeue_failed(self) -> None:
         n = self._with_manifest(lambda m: m.requeue_failed())
-        if n is not None:
+        if n is not UNAVAILABLE:
             self._log(f"Requeued {n:,} failed files. Press Start to retry them.")
 
     def _force_rescan(self) -> None:
-        if self._with_manifest(lambda m: m.set_meta("scan_complete", "0")) is not None:
+        if self._with_manifest(lambda m: m.set_meta("scan_complete", "0")) is not UNAVAILABLE:
             self._log("Next Start will rescan the source for new or changed files.")
 
     def _export(self) -> None:
         rows = self._with_manifest(lambda m: m.failures())
-        if rows is None:
+        if rows is UNAVAILABLE:
             return
         if not rows:
             messagebox.showinfo("Errors", "No failed files recorded.")
@@ -472,7 +486,8 @@ class App(ttk.Frame):
 
         self._refresh_workers(s)
 
-        if s.phase in ("finished", "stopped", "error") and self.btn_start["state"] == "disabled":
+        if s.phase in ("finished", "stopped", "error") and self._ui_busy:
+            self._ui_busy = False
             self.btn_start.configure(state="normal")
             self.btn_pause.configure(state="disabled", text="Pause")
             self.btn_stop.configure(state="disabled")
